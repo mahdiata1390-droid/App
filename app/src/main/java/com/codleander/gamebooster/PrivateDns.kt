@@ -2,9 +2,14 @@ package com.codleander.gamebooster
 
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.widget.Toast
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
@@ -25,6 +30,9 @@ object PrivateDns {
     const val PRESET_ADGUARD = 3
     const val PRESET_CUSTOM = 4
 
+    private const val TAG = "PrivateDns"
+    private const val REPORT_INTERVAL_MS = 30_000L
+
     /** An IP (used for the socket) and the TLS hostname (used for SNI and certificate checks). */
     data class Resolver(val preset: Int, val ip: String, val host: String)
 
@@ -34,6 +42,29 @@ object PrivateDns {
         Resolver(PRESET_QUAD9, "9.9.9.9", "dns.quad9.net"),
         Resolver(PRESET_ADGUARD, "94.140.14.14", "dns.adguard-dns.com")
     )
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var lastReportAt = 0L
+
+    /**
+     * Failures used to be swallowed, so a dead tunnel looked exactly like a button that does
+     * nothing. This logs every failure and shows a short toast, at most once per 30 seconds.
+     */
+    private fun report(message: String) {
+        Log.e(TAG, message)
+        val context = appContext ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastReportAt < REPORT_INTERVAL_MS) return
+        lastReportAt = now
+        mainHandler.post {
+            runCatching { Toast.makeText(context, message, Toast.LENGTH_LONG).show() }
+        }
+    }
 
     fun builtInResolvers(): List<Resolver> = builtIn
 
@@ -84,6 +115,7 @@ object PrivateDns {
      * service is already running, and it clears the stored state when the resolver is gone.
      */
     fun ensureStarted(context: Context) {
+        appContext = context.applicationContext
         if (!Prefs.dnsEnabled(context)) return
         if (resolver(context) == null) {
             Prefs.setDnsEnabled(context, false)
@@ -91,7 +123,13 @@ object PrivateDns {
         }
         val intent = Intent(context, DnsVpnService::class.java)
         intent.action = DnsVpnService.ACTION_START
-        runCatching { context.startService(intent) }
+        try {
+            context.startService(intent)
+        } catch (error: Exception) {
+            // Without this the toggle claimed "on" while no service was running at all.
+            Prefs.setDnsEnabled(context, false)
+            report("DNS service could not start: " + error.javaClass.simpleName + " " + error.message)
+        }
     }
 
     /**
@@ -121,6 +159,7 @@ object PrivateDns {
                 close()
                 attempt++
             }
+            report("No answer from " + resolver.host + " (" + resolver.ip + ":853)")
             return null
         }
 
@@ -133,7 +172,9 @@ object PrivateDns {
             socket?.let { if (!it.isClosed) return it }
             return try {
                 val plain = Socket()
-                protect?.invoke(plain)
+                if (protect?.invoke(plain) == false) {
+                    report("Could not protect the DNS socket from the tunnel")
+                }
                 plain.connect(InetSocketAddress(resolver.ip, 853), timeoutMs)
                 plain.soTimeout = timeoutMs
                 plain.tcpNoDelay = true
@@ -143,9 +184,17 @@ object PrivateDns {
                 secure.startHandshake()
                 socket = secure
                 secure
+            } catch (error: SSLException) {
+                report("TLS handshake with " + resolver.host + " failed: " + error.message)
+                null
             } catch (error: IOException) {
+                report(
+                    "Cannot reach " + resolver.ip + ":853 (" + error.javaClass.simpleName +
+                        "). Port 853 may be blocked on this network"
+                )
                 null
             } catch (error: SecurityException) {
+                report("Network access denied: " + error.message)
                 null
             }
         }
