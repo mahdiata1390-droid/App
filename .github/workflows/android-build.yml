@@ -8,42 +8,14 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Fix DNS picker dialog (remove setMessage so the list is shown)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/fix-dns-toggle-resolvers'
-        run: |
-          F="app/src/main/java/com/codleander/gamebooster/MainActivity.kt"
-          if grep -q 'setMessage(R.string.dns_about)' "$F"; then
-            sed -i '/\.setMessage(R\.string\.dns_about)/d' "$F"
-            if grep -q 'dns_about' "$F"; then echo "dns_about still referenced"; exit 1; fi
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add "$F"
-            git commit -m "Fix: remove setMessage from DNS picker so resolver list is visible"
-            git push origin HEAD:fix-dns-toggle-resolvers
-            echo "fix applied and pushed"
-          else
-            echo "fix already present"
-          fi
-
-      - name: Restore release keystore from secret
-        env:
-          GB_KEYSTORE_BASE64: ${{ secrets.GB_KEYSTORE_BASE64 }}
-        run: |
-          if [ -n "$GB_KEYSTORE_BASE64" ]; then
-            printf '%s' "$GB_KEYSTORE_BASE64" | base64 -d > app/gamebooster-release.jks
-            echo "keystore restored from repository secret"
-          else
-            echo "no keystore secret configured; using the keystore in the repository"
-          fi
 
       - name: Set up JDK
         uses: actions/setup-java@v4
@@ -68,48 +40,58 @@ jobs:
           PY
 
       - name: Run JVM unit tests
-        run: |
-          gradle --no-daemon --console=plain testDebugUnitTest > /tmp/test.log 2>&1 || {
-            echo "unit tests failed";
-            grep -nE "FAILED|error:|e: " /tmp/test.log | head -40;
-            tail -40 /tmp/test.log;
-            exit 1;
-          }
-          echo "unit tests passed"
+        run: gradle --no-daemon --console=plain testDebugUnitTest
 
       - name: Run Android lint
-        run: |
-          set +e
-          gradle --no-daemon --console=plain lintRelease > /tmp/lint.log 2>&1
-          status=$?
-          echo "lint exit: $status"
-          if [ "$status" -ne 0 ]; then
-            echo "--- lint totals ---"
-            grep -E "^[0-9]+ errors?" app/build/reports/lint-results-release.txt | tail -3
-            echo "--- lint errors ---"
-            grep -E ": Error: " app/build/reports/lint-results-release.txt | head -40 \
-              || grep -nE "Error:|error:" /tmp/lint.log | head -40
-          fi
-          exit $status
+        run: gradle --no-daemon --console=plain lintDebug
 
-      - name: Build release APK
-        run: gradle --no-daemon assembleRelease
+  release:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      GB_KEYSTORE_PATH: ${{ github.workspace }}/app/gamebooster-release.jks
+      GB_STORE_PASSWORD: ${{ secrets.GB_STORE_PASSWORD }}
+      GB_KEY_ALIAS: ${{ secrets.GB_KEY_ALIAS }}
+      GB_KEY_PASSWORD: ${{ secrets.GB_KEY_PASSWORD }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Rename release APK
+      - name: Require release signing secrets
+        env:
+          GB_KEYSTORE_BASE64: ${{ secrets.GB_KEYSTORE_BASE64 }}
         run: |
-          set -e
-          APK="$(find app/build/outputs/apk/release -maxdepth 1 -type f -name "*.apk" -print -quit)"
+          set -eu
+          test -n "$GB_KEYSTORE_BASE64" || { echo "GB_KEYSTORE_BASE64 is missing"; exit 1; }
+          test -n "$GB_STORE_PASSWORD" || { echo "GB_STORE_PASSWORD is missing"; exit 1; }
+          test -n "$GB_KEY_ALIAS" || { echo "GB_KEY_ALIAS is missing"; exit 1; }
+          test -n "$GB_KEY_PASSWORD" || { echo "GB_KEY_PASSWORD is missing"; exit 1; }
+          printf '%s' "$GB_KEYSTORE_BASE64" | base64 -d > "$GB_KEYSTORE_PATH"
+          chmod 600 "$GB_KEYSTORE_PATH"
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build signed release APK
+        run: gradle --no-daemon --console=plain assembleRelease
+
+      - name: Rename and verify APK
+        run: |
+          set -eu
+          APK="$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' -print -quit)"
           test -n "$APK"
           cp "$APK" "app/build/outputs/apk/release/FLASH BOOSTER.apk"
-          echo "Release APK: app/build/outputs/apk/release/FLASH BOOSTER.apk"
-
-      - name: Verify signed release APK
-        run: |
-          set -e
-          APK="app/build/outputs/apk/release/FLASH BOOSTER.apk"
-          test -f "$APK"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
-          echo "Signed FLASH BOOSTER.apk verification passed."
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs \
+            "app/build/outputs/apk/release/FLASH BOOSTER.apk"
 
       - name: Upload release APK
         uses: actions/upload-artifact@v4
@@ -117,3 +99,8 @@ jobs:
           name: flash-booster-release-1.2.1-${{ github.sha }}
           path: "app/build/outputs/apk/release/FLASH BOOSTER.apk"
           if-no-files-found: error
+          retention-days: 14
+
+      - name: Remove signing key
+        if: always()
+        run: rm -f "$GB_KEYSTORE_PATH"

@@ -7,14 +7,20 @@ local.properties
 *.aab
 dist/
 
-# The signed build that is published with each release is tracked, not ignored
-!release/*.apk
-
 # IDE
 .idea/
 *.iml
 
-# Signing key backups — never commit these
+# Signing material and credentials: never commit any of these
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+*.properties.local
+.env
+.env.*
 signing-backup/
 
 # OS
