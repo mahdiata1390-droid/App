@@ -32,6 +32,7 @@ object PrivateDns {
 
     private const val TAG = "PrivateDns"
     private const val REPORT_INTERVAL_MS = 30_000L
+    private const val DOT_PORT = 853
 
     /** An IP (used for the socket) and the TLS hostname (used for SNI and certificate checks). */
     data class Resolver(val preset: Int, val ip: String, val host: String)
@@ -51,11 +52,16 @@ object PrivateDns {
     @Volatile
     private var lastReportAt = 0L
 
+    /** Lets the service register itself so failures raised off the UI can still be shown. */
+    fun attach(context: Context) {
+        appContext = context.applicationContext
+    }
+
     /**
      * Failures used to be swallowed, so a dead tunnel looked exactly like a button that does
      * nothing. This logs every failure and shows a short toast, at most once per 30 seconds.
      */
-    private fun report(message: String) {
+    fun reportFailure(message: String) {
         Log.e(TAG, message)
         val context = appContext ?: return
         val now = System.currentTimeMillis()
@@ -107,6 +113,11 @@ object PrivateDns {
 
     fun disable(context: Context) {
         Prefs.setDnsEnabled(context, false)
+        runCatching {
+            context.startService(
+                Intent(context, DnsVpnService::class.java).setAction(DnsVpnService.ACTION_STOP)
+            )
+        }
         runCatching { context.stopService(Intent(context, DnsVpnService::class.java)) }
     }
 
@@ -128,7 +139,9 @@ object PrivateDns {
         } catch (error: Exception) {
             // Without this the toggle claimed "on" while no service was running at all.
             Prefs.setDnsEnabled(context, false)
-            report("DNS service could not start: " + error.javaClass.simpleName + " " + error.message)
+            reportFailure(
+                "DNS service could not start: " + error.javaClass.simpleName + " " + error.message
+            )
         }
     }
 
@@ -159,7 +172,7 @@ object PrivateDns {
                 close()
                 attempt++
             }
-            report("No answer from " + resolver.host + " (" + resolver.ip + ":853)")
+            reportFailure("No answer from " + resolver.host + " (" + resolver.ip + ":853)")
             return null
         }
 
@@ -170,31 +183,43 @@ object PrivateDns {
 
         private fun connection(timeoutMs: Int): SSLSocket? {
             socket?.let { if (!it.isClosed) return it }
+            var plain: Socket? = null
             return try {
-                val plain = Socket()
-                if (protect?.invoke(plain) == false) {
-                    report("Could not protect the DNS socket from the tunnel")
+                val raw = Socket()
+                plain = raw
+                // The tunnel captures port 53 only, but protecting the upstream socket keeps
+                // the resolver reachable even if the routes ever widen.
+                if (protect?.invoke(raw) == false) {
+                    reportFailure("Could not protect the DNS socket from the tunnel")
                 }
-                plain.connect(InetSocketAddress(resolver.ip, 853), timeoutMs)
-                plain.soTimeout = timeoutMs
-                plain.tcpNoDelay = true
+                raw.connect(InetSocketAddress(resolver.ip, DOT_PORT), timeoutMs)
+                raw.soTimeout = timeoutMs
+                raw.tcpNoDelay = true
                 val secure = (SSLSocketFactory.getDefault() as SSLSocketFactory)
-                    .createSocket(plain, resolver.host, 853, true) as SSLSocket
+                    .createSocket(raw, resolver.host, DOT_PORT, true) as SSLSocket
                 secure.useClientMode = true
+                // Without this an SSLSocket validates the chain but not the name on it, so a
+                // resolver IP that was hijacked could present any valid certificate.
+                val parameters = secure.sslParameters
+                parameters.endpointIdentificationAlgorithm = "HTTPS"
+                secure.sslParameters = parameters
                 secure.startHandshake()
                 socket = secure
                 secure
             } catch (error: SSLException) {
-                report("TLS handshake with " + resolver.host + " failed: " + error.message)
+                runCatching { plain?.close() }
+                reportFailure("TLS check for " + resolver.host + " failed: " + error.message)
                 null
             } catch (error: IOException) {
-                report(
+                runCatching { plain?.close() }
+                reportFailure(
                     "Cannot reach " + resolver.ip + ":853 (" + error.javaClass.simpleName +
                         "). Port 853 may be blocked on this network"
                 )
                 null
             } catch (error: SecurityException) {
-                report("Network access denied: " + error.message)
+                runCatching { plain?.close() }
+                reportFailure("Network access denied: " + error.message)
                 null
             }
         }

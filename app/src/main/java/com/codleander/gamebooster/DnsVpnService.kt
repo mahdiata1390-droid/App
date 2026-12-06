@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
@@ -41,7 +42,11 @@ class DnsVpnService : VpnService() {
     private var tunnel: ParcelFileDescriptor? = null
     private var output: FileOutputStream? = null
     private var pump: Thread? = null
-    private val workers = Executors.newFixedThreadPool(WORKERS)
+
+    // Created per tunnel. The old code built the pool once and called shutdownNow() on stop,
+    // so turning DNS off and on again left every query rejected by a dead pool.
+    private var workers: ExecutorService? = null
+
     private val writeLock = Any()
     private val sessionLock = Any()
     private var session: PrivateDns.Session? = null
@@ -52,6 +57,7 @@ class DnsVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        PrivateDns.attach(this)
         createChannel()
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= 34) {
@@ -70,20 +76,19 @@ class DnsVpnService : VpnService() {
             ACTION_STOP -> {
                 stopTunnel()
                 stopSelf()
-                return START_NOT_STICKY
             }
-            ACTION_START -> {
+            // A null action means the system recreated the service; treat it like a start
+            // instead of sitting in the foreground with no tunnel behind the notification.
+            ACTION_START, null -> {
                 if (PrivateDns.resolver(this) == null) {
                     Prefs.setDnsEnabled(this, false)
                     stopSelf()
-                    return START_NOT_STICKY
-                }
-                if (!startTunnel()) {
+                } else if (!startTunnel()) {
                     Prefs.setDnsEnabled(this, false)
                     stopSelf()
-                    return START_NOT_STICKY
                 }
             }
+            else -> stopSelf()
         }
         return START_NOT_STICKY
     }
@@ -98,14 +103,30 @@ class DnsVpnService : VpnService() {
             .addRoute(TUN_DNS, 32)
             .setBlocking(true)
         if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)
-        val descriptor = runCatching { builder.establish() }.getOrNull() ?: return false
+
+        val attempt = runCatching { builder.establish() }
+        val descriptor = attempt.getOrNull()
+        if (descriptor == null) {
+            val cause = attempt.exceptionOrNull()
+            PrivateDns.reportFailure(
+                if (cause != null) {
+                    "VPN tunnel could not start: " + cause.javaClass.simpleName + " " + cause.message
+                } else {
+                    "VPN permission was not granted, so private DNS could not start"
+                }
+            )
+            return false
+        }
 
         tunnel = descriptor
-        output = runCatching { FileOutputStream(descriptor.fileDescriptor) }.getOrNull()
-        if (output == null) {
+        val stream = runCatching { FileOutputStream(descriptor.fileDescriptor) }.getOrNull()
+        if (stream == null) {
+            PrivateDns.reportFailure("The DNS tunnel opened but could not be written to")
             stopTunnel()
             return false
         }
+        output = stream
+        workers = Executors.newFixedThreadPool(WORKERS)
         running = true
         pump = Thread({ readLoop(descriptor) }, "dns-tunnel").apply {
             isDaemon = true
@@ -126,7 +147,7 @@ class DnsVpnService : VpnService() {
             if (length < 0) break
             if (length == 0) continue
             val query = parse(buffer, length) ?: continue
-            runCatching { workers.execute { answer(query) } }
+            runCatching { workers?.execute { answer(query) } }
         }
         runCatching { input.close() }
     }
@@ -173,6 +194,8 @@ class DnsVpnService : VpnService() {
         val resolver = PrivateDns.resolver(this) ?: return
         val reply = sessionFor(resolver).exchange(query.payload, UPSTREAM_TIMEOUT_MS) ?: return
         if (reply.size < 12) return
+        // The answer must carry the transaction id of the question it belongs to.
+        if (reply[0] != query.payload[0] || reply[1] != query.payload[1]) return
         var packet = response(query, reply)
         if (packet.size > MTU) packet = response(query, truncated(reply))
         val stream = output ?: return
@@ -321,8 +344,10 @@ class DnsVpnService : VpnService() {
         synchronized(sessionLock) {
             session?.close()
             session = null
+            sessionKey = ""
         }
-        workers.shutdownNow()
+        workers?.shutdownNow()
+        workers = null
         Prefs.setDnsEnabled(this, false)
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
     }
