@@ -2035,7 +2035,6 @@ class MainActivity : Activity() {
 
         val builder = AlertDialog.Builder(this)
             .setTitle(R.string.private_dns)
-            .setMessage(R.string.dns_about)
             .setSingleChoiceItems(labels.toTypedArray(), selected) { dialog, which ->
                 dialog.dismiss()
                 when {
