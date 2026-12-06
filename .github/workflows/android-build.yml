@@ -7,12 +7,32 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Fix DNS picker dialog (remove setMessage so the list is shown)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/fix-dns-toggle-resolvers'
+        run: |
+          F="app/src/main/java/com/codleander/gamebooster/MainActivity.kt"
+          if grep -q 'setMessage(R.string.dns_about)' "$F"; then
+            sed -i '/\.setMessage(R\.string\.dns_about)/d' "$F"
+            if grep -q 'dns_about' "$F"; then echo "dns_about still referenced"; exit 1; fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add "$F"
+            git commit -m "Fix: remove setMessage from DNS picker so resolver list is visible"
+            git push origin HEAD:fix-dns-toggle-resolvers
+            echo "fix applied and pushed"
+          else
+            echo "fix already present"
+          fi
 
       - name: Restore release keystore from secret
         env:
