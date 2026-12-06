@@ -3,13 +3,18 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
-// Signing material comes from the environment when it is provided (CI secrets / a local
-// shell), so the key can be rotated without editing sources. The fallback keeps the
-// repository's own keystore working; see RELEASE.md for rotation steps.
-def releaseKeystorePath = System.getenv('GB_KEYSTORE_PATH') ?: 'gamebooster-release.jks'
-def releaseStorePassword = System.getenv('GB_STORE_PASSWORD') ?: 'GB-Release-2026!StormKey'
-def releaseKeyAlias = System.getenv('GB_KEY_ALIAS') ?: 'gamebooster'
-def releaseKeyPassword = System.getenv('GB_KEY_PASSWORD') ?: releaseStorePassword
+// Release credentials must never be stored in source control. Release builds fail fast
+// unless all four values are supplied by CI secrets or the local shell.
+def releaseKeystorePath = System.getenv('GB_KEYSTORE_PATH')
+def releaseStorePassword = System.getenv('GB_STORE_PASSWORD')
+def releaseKeyAlias = System.getenv('GB_KEY_ALIAS')
+def releaseKeyPassword = System.getenv('GB_KEY_PASSWORD')
+def releaseSigningConfigured = [
+    releaseKeystorePath,
+    releaseStorePassword,
+    releaseKeyAlias,
+    releaseKeyPassword
+].every { it != null && !it.trim().isEmpty() }
 
 android {
     namespace 'com.codleander.gamebooster'
@@ -24,11 +29,13 @@ android {
     }
 
     signingConfigs {
-        release {
-            storeFile file(releaseKeystorePath)
-            storePassword releaseStorePassword
-            keyAlias releaseKeyAlias
-            keyPassword releaseKeyPassword
+        if (releaseSigningConfigured) {
+            release {
+                storeFile file(releaseKeystorePath)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
         }
     }
 
@@ -38,18 +45,29 @@ android {
 
     buildTypes {
         release {
-            // Obfuscation + shrinking: class/member names and unused code are removed so the
-            // shipped APK cannot be read back as readable source.
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             debuggable false
-            signingConfig signingConfigs.release
+            if (releaseSigningConfigured) {
+                signingConfig signingConfigs.release
+            }
         }
         debug {
             minifyEnabled false
             debuggable true
         }
+    }
+}
+
+// assembleRelease must not silently produce an unsigned or accidentally debug-signed APK.
+gradle.taskGraph.whenReady { graph ->
+    if (graph.allTasks.any { it.name == 'assembleRelease' || it.name == 'bundleRelease' } &&
+        !releaseSigningConfigured) {
+        throw new GradleException(
+            'Release signing is not configured. Set GB_KEYSTORE_PATH, GB_STORE_PASSWORD, ' +
+            'GB_KEY_ALIAS and GB_KEY_PASSWORD.'
+        )
     }
 }
 
