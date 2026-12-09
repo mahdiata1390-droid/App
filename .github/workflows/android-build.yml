@@ -1,4 +1,4 @@
-name: Android Release
+name: Android Build
 
 on:
   push:
@@ -45,7 +45,7 @@ jobs:
       - name: Run Android lint
         run: gradle --no-daemon --console=plain lintDebug
 
-  release:
+  apk:
     needs: test
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
@@ -54,21 +54,21 @@ jobs:
       GB_STORE_PASSWORD: ${{ secrets.GB_STORE_PASSWORD }}
       GB_KEY_ALIAS: ${{ secrets.GB_KEY_ALIAS }}
       GB_KEY_PASSWORD: ${{ secrets.GB_KEY_PASSWORD }}
+      GB_KEYSTORE_BASE64: ${{ secrets.GB_KEYSTORE_BASE64 }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Require release signing secrets
-        env:
-          GB_KEYSTORE_BASE64: ${{ secrets.GB_KEYSTORE_BASE64 }}
+      - name: Detect release signing configuration
         run: |
-          set -eu
-          test -n "$GB_KEYSTORE_BASE64" || { echo "GB_KEYSTORE_BASE64 is missing"; exit 1; }
-          test -n "$GB_STORE_PASSWORD" || { echo "GB_STORE_PASSWORD is missing"; exit 1; }
-          test -n "$GB_KEY_ALIAS" || { echo "GB_KEY_ALIAS is missing"; exit 1; }
-          test -n "$GB_KEY_PASSWORD" || { echo "GB_KEY_PASSWORD is missing"; exit 1; }
-          printf '%s' "$GB_KEYSTORE_BASE64" | base64 -d > "$GB_KEYSTORE_PATH"
-          chmod 600 "$GB_KEYSTORE_PATH"
+          if [ -n "$GB_KEYSTORE_BASE64" ] && [ -n "$GB_STORE_PASSWORD" ] && [ -n "$GB_KEY_ALIAS" ] && [ -n "$GB_KEY_PASSWORD" ]; then
+            echo "SIGNED_RELEASE=true" >> "$GITHUB_ENV"
+            printf '%s' "$GB_KEYSTORE_BASE64" | base64 -d > "$GB_KEYSTORE_PATH"
+            chmod 600 "$GB_KEYSTORE_PATH"
+          else
+            echo "SIGNED_RELEASE=false" >> "$GITHUB_ENV"
+            echo "Signing secrets are missing; building a debug APK for testing."
+          fi
 
       - name: Set up JDK
         uses: actions/setup-java@v4
@@ -82,9 +82,11 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build signed release APK
+        if: env.SIGNED_RELEASE == 'true'
         run: gradle --no-daemon --console=plain assembleRelease
 
-      - name: Rename and verify APK
+      - name: Verify and prepare signed release APK
+        if: env.SIGNED_RELEASE == 'true'
         run: |
           set -eu
           APK="$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' -print -quit)"
@@ -92,12 +94,22 @@ jobs:
           cp "$APK" "app/build/outputs/apk/release/FLASH BOOSTER.apk"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs \
             "app/build/outputs/apk/release/FLASH BOOSTER.apk"
+          echo "APK_PATH=app/build/outputs/apk/release/FLASH BOOSTER.apk" >> "$GITHUB_ENV"
+          echo "APK_NAME=flash-booster-release-1.2.1-${GITHUB_SHA}" >> "$GITHUB_ENV"
 
-      - name: Upload release APK
+      - name: Build debug APK for testing
+        if: env.SIGNED_RELEASE != 'true'
+        run: |
+          gradle --no-daemon --console=plain assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk "app/build/outputs/apk/debug/FLASH BOOSTER-debug.apk"
+          echo "APK_PATH=app/build/outputs/apk/debug/FLASH BOOSTER-debug.apk" >> "$GITHUB_ENV"
+          echo "APK_NAME=flash-booster-debug-1.2.1-${GITHUB_SHA}" >> "$GITHUB_ENV"
+
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: flash-booster-release-1.2.1-${{ github.sha }}
-          path: "app/build/outputs/apk/release/FLASH BOOSTER.apk"
+          name: ${{ env.APK_NAME }}
+          path: ${{ env.APK_PATH }}
           if-no-files-found: error
           retention-days: 14
 
